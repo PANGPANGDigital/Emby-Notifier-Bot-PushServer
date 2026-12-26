@@ -24,9 +24,9 @@ services:
       FEISHU_PROXY: ""
 
       # 企业微信应用消息：三项必填；未指定 WECOM_TO_USER 时推送给 @all。
-      WECOM_CORP_ID: "your_corp_id"
-      WECOM_AGENT_ID: "应用AgentId"
-      WECOM_CORP_SECRET: "your_app_secret"
+      # WECOM_CORP_ID: "your_corp_id"
+      # WECOM_AGENT_ID: "应用AgentId"
+      # WECOM_CORP_SECRET: "your_app_secret"
       WECOM_TO_USER: "@all"
       # 企业微信 API 反向代理地址（可选）。设置后 bot 通过 HTTP 中转推送消息，
       # 适用于自建 Caddy/Nginx 反向代理不支持 CONNECT 隧道的场景。
