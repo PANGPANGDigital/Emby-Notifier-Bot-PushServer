@@ -38,8 +38,8 @@
 1. 克隆本仓库：
 
 ```sh
-git clone https://github.com/<你的用户名>/emby-notifier-bot-wecom.git
-cd emby-notifier-bot-wecom
+git clone https://github.com/PANGPANGDigital/Emby-Notifier-Bot-PushServer.git
+cd Emby-Notifier-Bot-PushServer
 ```
 
 2. 编辑 `docker-compose.yml`，填入你的配置：
