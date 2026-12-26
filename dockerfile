@@ -1,4 +1,4 @@
-# APP_VERSION = "1.0.0"
+# APP_VERSION = "1.0.3"
 # https://PeiFeng.li
 
 # 第一阶段：构建阶段
@@ -23,8 +23,8 @@ RUN pip install --no-cache-dir -r requirements.txt
 # 第二阶段：运行阶段。与构建阶段保持同一 Debian 发行版，避免 glibc/musl C 扩展不兼容。
 FROM docker.m.daocloud.io/library/python:3.11-slim
 
-ARG APP_VERSION=1.0.0
-LABEL org.opencontainers.image.title="Emby Notifier Bot WeCom" \
+ARG APP_VERSION=1.0.3
+LABEL org.opencontainers.image.title="Emby Notifier Bot PushServer" \
       org.opencontainers.image.version="${APP_VERSION}"
 
 # 从构建阶段复制虚拟环境

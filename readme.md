@@ -1,13 +1,14 @@
-# Emby Notifier Bot — 企业微信应用推送版 V1.0.2
+# Emby Notifier Bot — 企业微信应用推送版 V1.0.3
 
-基于 [leolitaly/emby-notifier-bot](https://hub.docker.com/r/leolitaly/emby-notifier-bot) 扩展而来。实时监控 Emby 媒体服务器事件，通过 **Telegram Bot** 和/或 **企业微信自建应用** 推送格式化通知。
+基于 [leolitaly/emby-notifier-bot](https://hub.docker.com/r/leolitaly/emby-notifier-bot) 扩展而来。实时监控 Emby 媒体服务器事件，通过 **Telegram Bot**、**飞书群自定义机器人** 和/或 **企业微信自建应用** 推送格式化通知。
 
 ## 核心特性
 
 - **多通道推送**：Telegram、飞书、企业微信可同时启用，互不依赖；只配置其中一个也能正常运行
+- **飞书消息卡片**：飞书通道采用结构化交互卡片（`interactive`），支持按事件类型区分顶部标题栏配色（新增入库绿色、删除红色、元数据刷新靛青、开始播放/登录/启动蓝色、暂停橙色、停止/登出灰色）、字段加粗与图标对齐、原生分割线、时间戳及底部署名 `Emby Notifier`
 - **事件去重**：基于事件 ID + TTL 缓存，避免重复推送
 - **冷却机制**：播放事件 5 秒冷却、用户登录 5 秒冷却，防止通知轰炸
-- **智能封面**：自动匹配剧集/电影封面，通过 Telegram/WeChat 发送图片消息
+- **智能封面**：自动匹配剧集/电影封面，通过 Telegram/WeChat 发送图片消息（飞书保持纯文本卡片样式）
 - **企业微信反向代理**：支持通过 Caddy/Nginx 中转 HTTP 流量推送企业微信消息
 - **失败重试**：Telegram 发送失败事件自动进入重试队列，指数退避
 - **回调验签**：可选提供 `/wecom-callback` 接口完成企业微信 URL 验证
@@ -163,6 +164,19 @@ A: 确保 `EMBY_SERVER_URL` 和 `EMBY_API_KEY` 已正确配置，且 Emby 服务
 **Q: 企业微信回调验签如何配置？**
 
 A: 在企业微信管理后台设置“接收消息”回调 URL 为 `https://<公网域名>/wecom-callback`，同时配置 `WECOM_TOKEN` 和 `WECOM_ENCODING_AES_KEY`。服务会自动处理 URL 验证请求。
+
+## 更新日志
+
+### V1.0.3
+
+- **飞书通知升级为消息卡片（`interactive`）**：
+  - 采用结构化卡片渲染（白底圆角 + 彩色标题栏 + 加粗字段 + 原生 `hr` 分割线 + 底部 `Emby Notifier` 署名）
+  - 新增入库（`library.new`）使用绿色标题栏，其他事件按类型区分配色（删除红色、元数据刷新靛青、开始播放/用户登录/启动蓝色、暂停橙色、停止/登出灰色）
+  - 保留字段图标并修复多余空格导致的间距异常
+  - 补齐飞书通知时间戳，格式如 `YYYY/MM/DD HH:MM:SS (UTC+8)`
+  - 飞书保持纯文本卡片，移除原失效的封面下载/上传逻辑，不影响 Telegram 与企业微信通道
+  - 修复剧集标题拼接时可能出现的重复 `【剧集】` 问题
+  - 转义卡片正文中的 `<` / `>` 字符，避免特殊标题破坏 Markdown 排版
 
 ## 相关项目
 

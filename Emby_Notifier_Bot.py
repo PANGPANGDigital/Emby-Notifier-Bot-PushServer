@@ -1,4 +1,4 @@
-# APP_VERSION = "1.0.2"
+# APP_VERSION = "1.0.3"
 # https://PeiFeng.li
 
 import logging
@@ -109,7 +109,7 @@ class NetworkUtils:
             logger.info(f"已设置HTTPS代理: {https_proxy}")
 
 # --- 基础配置 ---
-APP_VERSION = "1.0.2"
+APP_VERSION = "1.0.3"
 DEFAULT_TZ = "Europe/Rome"
 USER_TZ = pytz.timezone(os.getenv('TZ', DEFAULT_TZ))
 PLAY_EVENT_COOLDOWN = 5  # 播放类事件冷却时间（5秒）
