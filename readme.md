@@ -1,6 +1,12 @@
-# Emby Notifier Bot PushServer V1.0.3
+<p align="center">
+  <img src="assets/emby-notifier-logo.png" alt="Emby Notifier Bot PushServer Logo" width="128" />
+</p>
 
-基于 [leolitaly/emby-notifier-bot](https://hub.docker.com/r/leolitaly/emby-notifier-bot) 扩展而来。实时监控 Emby 媒体服务器事件，通过 **Telegram Bot**、**飞书群自定义机器人** 和/或 **企业微信自建应用** 推送格式化通知。
+<h1 align="center">Emby Notifier Bot PushServer V1.0.3</h1>
+
+<p align="center">
+  基于 <a href="https://hub.docker.com/r/leolitaly/emby-notifier-bot">leolitaly/emby-notifier-bot</a> 扩展而来。实时监控 Emby 媒体服务器事件，通过 <strong>Telegram Bot</strong>、<strong>飞书群自定义机器人</strong> 和/或 <strong>企业微信自建应用</strong> 推送格式化通知。
+</p>
 
 ## 核心特性
 
