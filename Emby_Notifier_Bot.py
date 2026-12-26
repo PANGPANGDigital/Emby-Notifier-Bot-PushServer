@@ -609,13 +609,31 @@ async def wecom_callback_handler(request: web.Request) -> web.Response:
 
 
 # ============================================================
-# 飞书群自定义机器人
+# 飞书群自定义机器人（消息卡片 interactive）
 # ============================================================
 
-FEISHU_POST_MAX_DESC_BYTES = 4096
 FEISHU_TITLE_MAX_BYTES = 128
-FEISHU_IMAGE_UPLOAD_URL = "https://open.feishu.cn/open-apis/im/v1/images"
 FEISHU_MSG_API_TIMEOUT = 15.0
+FEISHU_CARD_FOOTER = "Emby Notifier"
+
+FEISHU_HEADER_TEMPLATES = {
+    "library.new": "green",
+    "library.deleted": "red",
+    "metadata.update": "indigo",
+    "playback.start": "blue",
+    "playback.pause": "orange",
+    "playback.stop": "grey",
+    "user.authenticated": "blue",
+    "user.logout": "grey",
+    "startup": "blue",
+    "warning": "orange",
+    "unknown": "grey",
+}
+
+MEDIA_TYPE_MAP = {
+    "Movie": "电影", "Episode": "剧集", "Series": "剧集", "Season": "季",
+    "Music": "音乐", "Audio": "音频", "Album": "专辑", "Folder": "文件夹", "BoxSet": "合集"
+}
 
 
 def _truncate_to_byte_limit(s: str, max_bytes: int) -> str:
@@ -628,48 +646,292 @@ def _truncate_to_byte_limit(s: str, max_bytes: int) -> str:
     return truncated.decode("utf-8", errors="replace")
 
 
-def _build_feishu_post_content(text: str) -> Tuple[str, List]:
-    lines = text.split("\n")
-    non_empty = [l for l in lines if l.strip()]
-    if non_empty:
-        first = non_empty[0].strip()
-        title = _truncate_to_byte_limit(first, FEISHU_TITLE_MAX_BYTES)
-        if title == first:
-            content_lines = lines[1:]
-        else:
-            content_lines = lines
+def _feishu_emoji(key: str) -> str:
+    """获取不带首尾空格的 emoji，避免飞书卡片内间距过大。"""
+    return get_emoji(key).strip()
+
+
+def _escape_feishu_md(value: Any) -> str:
+    text = str(value) if value is not None else ""
+    return text.replace("<", "&lt;").replace(">", "&gt;")
+
+
+def _format_feishu_timestamp(dt: Optional[datetime] = None) -> str:
+    local_dt = dt.astimezone(USER_TZ) if dt else datetime.now(USER_TZ)
+    offset = local_dt.utcoffset()
+    if offset is not None:
+        total_minutes = int(offset.total_seconds() // 60)
+        sign = "+" if total_minutes >= 0 else "-"
+        hours, minutes = divmod(abs(total_minutes), 60)
+        tz_label = f"UTC{sign}{hours}" if minutes == 0 else f"UTC{sign}{hours}:{minutes:02d}"
     else:
-        title = "Emby 通知"
-        content_lines = lines
-
-    raw_desc = "\n".join(content_lines).strip()
-    if not raw_desc:
-        raw_desc = " "
-
-    desc = _truncate_to_byte_limit(raw_desc, FEISHU_POST_MAX_DESC_BYTES)
-    content = _parse_feishu_lines(desc)
-    return title, content
+        tz_label = USER_TZ.zone
+    return f"{local_dt.strftime('%Y/%m/%d %H:%M:%S')} ({tz_label})"
 
 
-def _parse_feishu_lines(text: str) -> List:
-    result: List = []
-    for raw_line in text.split("\n"):
-        paragraph: List = []
-        parts = re.split(r'(\[.*?\]\(.*?\)|https?://\S+)', raw_line)
-        for part in parts:
-            if not part:
-                continue
-            if re.match(r'\[.*?\]\(.*?\)', part):
-                m = re.match(r'\[(.*?)\]\((.*?)\)', part)
-                if m:
-                    paragraph.append({"tag": "a", "text": m.group(1), "href": m.group(2)})
-                    continue
-            if part.startswith("http://") or part.startswith("https://"):
-                paragraph.append({"tag": "a", "text": part, "href": part})
-                continue
-            paragraph.append({"tag": "text", "text": part})
-        result.append(paragraph)
-    return result
+def _feishu_field(emoji_key: str, label: str, value: Any) -> str:
+    icon = _feishu_emoji(emoji_key)
+    return f"{icon} **{label}：** {_escape_feishu_md(value)}"
+
+
+def _feishu_rating_emoji_key(community_rating: Optional[float]) -> str:
+    if community_rating is None:
+        return "rating_default"
+    if community_rating >= 9.0:
+        return "rating_perfect"
+    if community_rating >= 7.0:
+        return "rating_good"
+    if community_rating >= 5.1:
+        return "rating_low"
+    return "rating_poor"
+
+
+def _format_feishu_media_text(item: Dict) -> Tuple[str, str]:
+    """返回 (媒体类型 emoji_key, 无 emoji 的格式化媒体文本)。"""
+    original_media_type = item.get("Type", "").lower()
+    media_type = MEDIA_TYPE_MAP.get(item.get("Type"), item.get("Type", "未知媒体"))
+    name = item.get("Name", "未知名称")
+    year = item.get("ProductionYear")
+    base_name = f"{name} ({year})" if year else name
+
+    if media_type == "剧集":
+        series_name = item.get("SeriesName")
+        season = item.get("ParentIndexNumber")
+        episode = item.get("IndexNumber")
+        if series_name and season is not None and episode is not None:
+            return original_media_type, f"【剧集】{series_name} S{season:02d}E{episode:02d} · {base_name}"
+        if series_name:
+            return original_media_type, f"【剧集】{series_name} · {base_name}"
+        if season is not None and episode is not None:
+            return original_media_type, f"【剧集】S{season:02d}E{episode:02d} · {base_name}"
+        return original_media_type, f"【剧集】{base_name}"
+
+    return original_media_type, f"【{media_type}】{base_name}"
+
+
+def _build_feishu_card(
+    title: str,
+    sections: List[List[str]],
+    template: str = "blue",
+    footer: str = FEISHU_CARD_FOOTER,
+) -> dict:
+    elements: List[dict] = []
+    valid_sections = [[line for line in section if line] for section in sections]
+    valid_sections = [section for section in valid_sections if section]
+
+    for idx, section_lines in enumerate(valid_sections):
+        if idx > 0:
+            elements.append({"tag": "hr"})
+        elements.append({
+            "tag": "div",
+            "text": {
+                "tag": "lark_md",
+                "content": "\n\n".join(section_lines),
+            },
+        })
+
+    if footer:
+        elements.append({"tag": "hr"})
+        elements.append({
+            "tag": "note",
+            "elements": [{"tag": "plain_text", "content": footer}],
+        })
+
+    return {
+        "config": {"wide_screen_mode": True},
+        "header": {
+            "template": template,
+            "title": {
+                "tag": "plain_text",
+                "content": _truncate_to_byte_limit(title, FEISHU_TITLE_MAX_BYTES),
+            },
+        },
+        "elements": elements,
+    }
+
+
+def build_feishu_library_card(event_data: Dict, item: Dict, event_type: str) -> dict:
+    title_map = {
+        "library.new": f"{_feishu_emoji('library.new')} 媒体库更新 | 新增内容",
+        "library.deleted": f"{_feishu_emoji('library.deleted')} 媒体库更新 | 内容删除",
+        "metadata.update": f"{_feishu_emoji('metadata.update')} 媒体库更新 | 元数据刷新",
+    }
+    title = title_map.get(event_type, f"{_feishu_emoji('info')} {event_type}")
+    template = FEISHU_HEADER_TEMPLATES.get(event_type, "blue")
+
+    media_emoji_key, media_text = _format_feishu_media_text(item)
+    primary_section = [
+        _feishu_field("time", "时间", _format_feishu_timestamp()),
+        _feishu_field(media_emoji_key, "内容", media_text),
+    ]
+
+    description = process_html_tags(event_data.get("Description", ""))
+    file_path = item.get("Path", "")
+    episode_range = extract_episode_range(f"{description} {file_path}")
+    series_name = item.get("SeriesName")
+    album_name = item.get("Album")
+    media_type = MEDIA_TYPE_MAP.get(item.get("Type"), item.get("Type", "未知媒体"))
+
+    detail_section: List[str] = []
+    if event_type == "library.new":
+        community_rating = item.get("CommunityRating")
+        rating_key = _feishu_rating_emoji_key(community_rating)
+        if community_rating is not None:
+            rating_value = f"{community_rating:.{RATING_DECIMAL_PLACES}f}/10"
+        else:
+            rating_value = "暂无"
+        detail_section.append(_feishu_field(rating_key, "社区评分", rating_value))
+
+    if episode_range:
+        detail_section.append(_feishu_field("season_range", "季集范围", episode_range))
+
+    tmdb_id_match = re.search(r'TmdbId:\s*(\d+)', description)
+    if tmdb_id_match:
+        detail_section.append(_feishu_field("info", "TMDB ID", tmdb_id_match.group(1)))
+
+    if series_name and media_type != "剧集":
+        detail_section.append(_feishu_field("info", "所属系列", series_name))
+    elif album_name:
+        detail_section.append(_feishu_field("info", "所属专辑", album_name))
+
+    if event_type == "metadata.update":
+        updated_fields = parse_updated_fields(description)
+        if updated_fields:
+            detail_section.append(_feishu_field("metadata.update", "已更新字段", ", ".join(updated_fields)))
+
+    sections: List[List[str]] = [primary_section]
+    if detail_section:
+        sections.append(detail_section)
+
+    overview = process_html_tags(item.get("Overview") or item.get("Plot") or "")
+    if len(overview) > OVERVIEW_MAX_LENGTH:
+        overview = overview[:OVERVIEW_MAX_LENGTH] + "..."
+    if overview:
+        sections.append([f"{_feishu_emoji('overview')} **剧情简介：**\n{_escape_feishu_md(overview)}"])
+
+    return _build_feishu_card(title=title, sections=sections, template=template)
+
+
+def build_feishu_playback_card(
+    data: Dict,
+    item: Dict,
+    user: Dict,
+    event_type: str,
+    device_name: str,
+    ip_address: str,
+) -> dict:
+    title_map = {
+        "playback.start": f"{_feishu_emoji('playback')} 播放通知 | 开始播放",
+        "playback.pause": "⏸️ 播放通知 | 播放暂停",
+        "playback.stop": "⏹️ 播放通知 | 停止播放",
+    }
+    title = title_map.get(event_type, f"{_feishu_emoji('playback')} 播放通知")
+    template = FEISHU_HEADER_TEMPLATES.get(event_type, "blue")
+
+    media_emoji_key, media_text = _format_feishu_media_text(item)
+    primary_section = [
+        _feishu_field("time", "时间", _format_feishu_timestamp()),
+        _feishu_field(media_emoji_key, "内容", media_text),
+    ]
+
+    detail_section = [
+        _feishu_field("user", "用户", user.get("Name", "未知用户")),
+        _feishu_field("device", "设备", device_name),
+        _feishu_field("ip", "IP", ip_address),
+    ]
+
+    if event_type in ("playback.stop", "playback.pause"):
+        playback_info = data.get("PlaybackInfo", {})
+        position = playback_info.get("PositionTicks", 0)
+        runtime = item.get("RunTimeTicks", 0)
+        played = ticks_to_time(position)
+        total = ticks_to_time(runtime)
+        if runtime > 0:
+            progress = round((position / runtime) * 100, 1)
+            detail_section.append(_feishu_field("progress", "进度", f"{progress}% | 已播放: {played} / 总时长: {total}"))
+        else:
+            detail_section.append(_feishu_field("progress", "播放时长", f"{played} (总时长未知)"))
+    else:
+        position = data.get("PositionTicks")
+        runtime = item.get("RunTimeTicks")
+        if position and runtime and runtime > 0:
+            progress = round((position / runtime) * 100, 1)
+            played = ticks_to_time(position)
+            total = ticks_to_time(runtime)
+            detail_section.append(_feishu_field("progress", "进度", f"{progress}% | 已播放: {played} / 总时长: {total}"))
+
+    sections: List[List[str]] = [primary_section, detail_section]
+    if event_type == "playback.start":
+        overview = process_html_tags(item.get("Overview", "暂无剧情简介"))
+        if len(overview) > OVERVIEW_MAX_LENGTH:
+            overview = overview[:OVERVIEW_MAX_LENGTH] + "..."
+        if overview:
+            sections.append([f"{_feishu_emoji('overview')} **剧情简介：**\n{_escape_feishu_md(overview)}"])
+
+    return _build_feishu_card(title=title, sections=sections, template=template)
+
+
+def build_feishu_user_card(
+    user: Dict,
+    event_type: str,
+    device_name: str,
+    ip_address: str,
+    client_name: str,
+) -> dict:
+    is_login = event_type in ("user.login", "user.authenticated")
+    action = "登录成功" if is_login else "已登出"
+    title = f"{_feishu_emoji('user')} 用户操作 | {action}"
+    template = FEISHU_HEADER_TEMPLATES.get(event_type, "blue")
+
+    primary_section = [
+        _feishu_field("time", "时间", _format_feishu_timestamp()),
+        _feishu_field("user", "用户名", user.get("Name", "未知用户")),
+    ]
+
+    detail_section = [
+        _feishu_field("device", "设备", device_name),
+        _feishu_field("ip", "IP", ip_address),
+        _feishu_field("info", "客户端", client_name),
+    ]
+
+    if is_login:
+        last_active = user.get("LastActivityDate")
+        if last_active:
+            try:
+                utc_time = datetime.fromisoformat(last_active.replace('Z', '+00:00'))
+                detail_section.append(_feishu_field("time", "最后活动", _format_feishu_timestamp(utc_time)))
+            except Exception:
+                pass
+
+    return _build_feishu_card(title=title, sections=[primary_section, detail_section], template=template)
+
+
+def build_feishu_startup_card(startup_dt: datetime, monitored_events_chinese: List[str]) -> dict:
+    title = f"{_feishu_emoji('startup')} Emby 监控通知服务已启动"
+    primary_section = [
+        _feishu_field("time", "启动时间", _format_feishu_timestamp(startup_dt)),
+        _feishu_field("info", "版本", APP_VERSION),
+        _feishu_field("info", "时区", USER_TZ.zone),
+    ]
+    channels_section = [
+        _feishu_field("info", "Telegram", f"接收 ID 数量 {len(Config.TELEGRAM_CHAT_IDS)}"),
+        _feishu_field("info", "企业微信", "已启用" if wecom_client else "未启用"),
+        _feishu_field("info", "飞书群机器人", f"已启用（{len(Config.FEISHU_WEBHOOK_URLS)} 个 webhook）"),
+        _feishu_field(
+            "info",
+            "网络代理",
+            "已启用" if (Config.HTTP_PROXY or Config.HTTPS_PROXY or Config.WECOM_PROXY) else "未启用",
+        ),
+        _feishu_field("info", "防频繁通知", f"已启用 {PLAY_EVENT_COOLDOWN} 秒冷却时间"),
+    ]
+    events_section = [
+        _feishu_field("info", "监控事件", ", ".join(monitored_events_chinese)),
+    ]
+    return _build_feishu_card(
+        title=title,
+        sections=[primary_section, channels_section, events_section],
+        template=FEISHU_HEADER_TEMPLATES["startup"],
+    )
 
 
 class FeishuClient:
@@ -697,98 +959,23 @@ class FeishuClient:
             logger.error("飞书消息发送异常：%s", exc)
             return False
 
-    async def send_post(self, title: str, content: List) -> bool:
+    async def send_card(self, card: dict) -> bool:
         payload = {
-            "msg_type": "post",
-            "content": {
-                "post": {
-                    "zh_cn": {
-                        "title": title,
-                        "content": content,
-                    }
-                }
-            },
+            "msg_type": "interactive",
+            "card": card,
         }
         tasks = [self._post(url, payload) for url in Config.FEISHU_WEBHOOK_URLS]
         results = await asyncio.gather(*tasks, return_exceptions=True)
         return any(r is True for r in results)
-
-    async def send_image(self, image_bytes: bytes, image_key: str = "") -> bool:
-        payload = {
-            "msg_type": "image",
-            "content": {"image_key": image_key},
-        }
-        if not image_key:
-            try:
-                image_key = await self._upload_image(image_bytes)
-            except Exception as exc:
-                logger.warning("飞书封面上传失败，跳过图片消息：%s", exc)
-                return False
-            if not image_key:
-                return False
-        payload["content"]["image_key"] = image_key
-        tasks = [self._post(url, payload) for url in Config.FEISHU_WEBHOOK_URLS]
-        results = await asyncio.gather(*tasks, return_exceptions=True)
-        return any(r is True for r in results)
-
-    async def _upload_image(self, image_bytes: bytes) -> str:
-        files = {"image": ("cover.jpg", BytesIO(image_bytes), "image/jpeg")}
-        resp = await self.client.post(
-            FEISHU_IMAGE_UPLOAD_URL,
-            files=files,
-            headers={"User-Agent": f"EmbyNotifier/Feishu/{APP_VERSION}"},
-        )
-        resp.raise_for_status()
-        body = resp.json()
-        if body.get("code") == 0:
-            return body["data"]["image_key"]
-        raise RuntimeError(f"上传失败：{body.get('code')} {body.get('msg')}")
 
 
 feishu_client = FeishuClient() if Config.feishu_configured() else None
 
 
-async def send_feishu_message(text: str, image_url: Optional[str] = None) -> bool:
+async def send_feishu_card(card: dict) -> bool:
     if not feishu_client:
         return False
-
-    title, content = _build_feishu_post_content(text)
-    post_sent = await feishu_client.send_post(title, content)
-
-    class _ImageDownloader:
-        def __init__(self, proxy: Optional[str]):
-            self._client = httpx.AsyncClient(
-                timeout=httpx.Timeout(FEISHU_MSG_API_TIMEOUT),
-                follow_redirects=True,
-                proxies=proxy or {},
-            )
-
-        async def get(self, url: str) -> Optional[bytes]:
-            try:
-                resp = await self._client.get(url)
-                resp.raise_for_status()
-                if resp.headers.get("content-type", "").startswith("image/"):
-                    return resp.content
-            except httpx.HTTPError as exc:
-                logger.warning("飞书封面下载失败：%s", exc)
-            return None
-
-        async def close(self) -> None:
-            await self._client.aclose()
-
-    if image_url and image_url.strip():
-        _img_downloader = _ImageDownloader(Config.FEISHU_PROXY)
-
-        try:
-            image_bytes = await _img_downloader.get(image_url.strip())
-            if image_bytes:
-                await feishu_client.send_image(image_bytes)
-        except Exception as exc:
-            logger.warning("飞书封面上传失败：%s", exc)
-        finally:
-            await _img_downloader.close()
-
-    return post_sent
+    return await feishu_client.send_card(card)
 
 # --- Telegram Bot 初始化 ---
 async def initialize_telegram_bot():
@@ -1503,18 +1690,23 @@ async def emby_webhook_handler(request: web.Request) -> web.Response:
         
         notification_text = ""
         image_url = None
+        feishu_card = None
         
         if event_type == "user.authenticated":
             if not user:
                 user = {"Name": "未知用户"}
             client_name = session.get("Client") or session.get("DeviceName") or "未知客户端"
             notification_text = format_user_event(user, event_type, device_name, ip_address, client_name)
+            if feishu_client:
+                feishu_card = build_feishu_user_card(user, event_type, device_name, ip_address, client_name)
         
         elif event_type == "user.logout":
             if not user:
                 user = {"Name": "未知用户"}
             client_name = session.get("Client") or session.get("DeviceName") or "未知客户端"
             notification_text = format_user_event(user, event_type, device_name, ip_address, client_name)
+            if feishu_client:
+                feishu_card = build_feishu_user_card(user, event_type, device_name, ip_address, client_name)
         
         elif event_type.startswith("playback"):
             if event_type in ["playback.stop", "playback.pause"]:
@@ -1566,18 +1758,41 @@ async def emby_webhook_handler(request: web.Request) -> web.Response:
                 caption.extend(["", f"{get_emoji('overview')} 剧情:\n{overview}"])
                 notification_text = "\n".join(caption)
                 image_url = get_emby_image_url(item, for_wecom=True) if ENABLE_COVERS else None
+
+            if feishu_client:
+                feishu_card = build_feishu_playback_card(data, item, user, event_type, device_name, ip_address)
         
         elif event_type in ["library.new", "library.deleted", "metadata.update"]:
             if not item:
                 msg = [f"⭐ 媒体库事件 ⭐", "", f"{get_emoji('error')} 缺少详细数据"]
                 notification_text = "\n".join(msg)
+                if feishu_client:
+                    feishu_card = _build_feishu_card(
+                        title=f"{_feishu_emoji('error')} 媒体库事件",
+                        sections=[[
+                            _feishu_field("time", "时间", _format_feishu_timestamp()),
+                            _feishu_field("error", "说明", "缺少详细数据"),
+                        ]],
+                        template=FEISHU_HEADER_TEMPLATES["warning"],
+                    )
             else:
                 notification_text = format_library_event(data, item, event_type)
                 image_url = get_emby_image_url(item, for_wecom=True) if ENABLE_COVERS else None
+                if feishu_client:
+                    feishu_card = build_feishu_library_card(data, item, event_type)
         
         else:
             msg = [f"⭐ 未知事件 ⭐", f"{get_emoji('info')} 事件类型: {event_type}"]
             notification_text = "\n".join(msg)
+            if feishu_client:
+                feishu_card = _build_feishu_card(
+                    title=f"{_feishu_emoji('info')} 未知事件",
+                    sections=[[
+                        _feishu_field("time", "时间", _format_feishu_timestamp()),
+                        _feishu_field("info", "事件类型", event_type),
+                    ]],
+                    template=FEISHU_HEADER_TEMPLATES["unknown"],
+                )
         
         # Telegram / 企业微信 / 飞书 三通道互不依赖
         send_results = {}
@@ -1588,7 +1803,7 @@ async def emby_webhook_handler(request: web.Request) -> web.Response:
                 send_results = await send_telegram_message(notification_text, event_key)
 
         wecom_sent = await send_wecom_message(notification_text, image_url) if wecom_client else False
-        feishu_sent = await send_feishu_message(notification_text, image_url) if feishu_client else False
+        feishu_sent = await send_feishu_card(feishu_card) if (feishu_client and feishu_card) else False
         
         # 处理发送失败的聊天ID
         for chat_id, msg_id in send_results.items():
@@ -1639,7 +1854,8 @@ async def main():
             web.post('/wecom-callback', wecom_callback_handler),
         ])
     
-    startup_time = datetime.now(USER_TZ).strftime('%Y-%m-%d %H:%M:%S')
+    startup_dt = datetime.now(USER_TZ)
+    startup_time = startup_dt.strftime('%Y-%m-%d %H:%M:%S')
     
     # 将监控事件列表转换为中文
     monitored_events_chinese = [EVENT_NAME_MAP.get(event, event) for event in EMBY_MONITOR_EVENTS]
@@ -1662,7 +1878,7 @@ async def main():
     stats_task = asyncio.create_task(print_cache_stats())
     logger.info("缓存统计任务已启动%s", "，Telegram 失败事件重试任务已启动" if retry_task else "")
     
-    start_event_key = f"startup_{datetime.now(USER_TZ).timestamp()//300}"
+    start_event_key = f"startup_{startup_dt.timestamp()//300}"
     if telegram_enabled:
         await send_telegram_message(startup_info, start_event_key)
     elif Config.telegram_configured():
@@ -1678,7 +1894,7 @@ async def main():
     if wecom_client:
         await send_wecom_message(startup_info)
     if feishu_client:
-        await send_feishu_message(startup_info)
+        await send_feishu_card(build_feishu_startup_card(startup_dt, monitored_events_chinese))
     
     runner = web.AppRunner(webapp)
     await runner.setup()
