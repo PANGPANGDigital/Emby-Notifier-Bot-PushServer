@@ -2,7 +2,7 @@
   <img src="assets/emby-notifier-logo.png" alt="Emby Notifier Bot PushServer Logo" width="128" />
 </p>
 
-<h1 align="center">Emby Notifier Bot PushServer V1.0.3</h1>
+<h1 align="center">Emby Notifier Bot PushServer V1.0.4</h1>
 
 <p align="center">
   基于 <a href="https://hub.docker.com/r/leolitaly/emby-notifier-bot">leolitaly/emby-notifier-bot</a> 扩展而来。实时监控 Emby 媒体服务器事件，通过 <strong>Telegram Bot</strong>、<strong>飞书群自定义机器人</strong> 和/或 <strong>企业微信自建应用</strong> 推送格式化通知。
@@ -111,6 +111,9 @@ docker compose logs -f emby-notifier-bot
 | `HTTP_PROXY` / `HTTPS_PROXY` | 全局网络代理；企业微信未指定 `WECOM_PROXY` 时会回退使用 |
 | `ENABLE_COVERS` | 是否向 Telegram 发送封面，默认 `true` |
 | `OVERVIEW_MAX_LENGTH` | 剧情简介最大长度，默认 `300` |
+| `LIBRARY_BATCH_ENABLED` | 是否开启单集媒体库事件（`library.new` / `library.deleted` / `metadata.update`）批量聚合，默认 `true` |
+| `LIBRARY_BATCH_WINDOW` | 剧集聚合滑动防抖窗口（秒），默认 `30`；设为 `0` 时关闭聚合 |
+| `LIBRARY_BATCH_MAX_WAIT` | 剧集聚合最大等待上限（秒），默认 `120` |
 | `TZ` | 时区，示例 `Asia/Shanghai` |
 | `DEBUG_MODE` | 调试日志，默认 `false` |
 | `WEBHOOK_HOST` / `WEBHOOK_PORT` | 监听地址和端口，默认 `0.0.0.0:53211` |
@@ -172,6 +175,21 @@ A: 确保 `EMBY_SERVER_URL` 和 `EMBY_API_KEY` 已正确配置，且 Emby 服务
 A: 在企业微信管理后台设置“接收消息”回调 URL 为 `https://<公网域名>/wecom-callback`，同时配置 `WECOM_TOKEN` 和 `WECOM_ENCODING_AES_KEY`。服务会自动处理 URL 验证请求。
 
 ## 更新日志
+
+### V1.0.4
+
+- **整季剧集批量聚合通知**：
+  - 针对 `library.new` / `library.deleted` / `metadata.update` 的单集（`Episode`）事件按剧集自动合并（滑动防抖窗口默认 `30` 秒、最大等待上限 `120` 秒，单集仍保持原格式）
+  - 新增环境变量 `LIBRARY_BATCH_ENABLED`、`LIBRARY_BATCH_WINDOW`、`LIBRARY_BATCH_MAX_WAIT`
+  - 多集自动合并季集区间（支持 `S00`、跨季、缺集及 100+ 集），并修复 `extract_episode_range` 超过 99 集时的排序问题
+  - 批量时 Telegram / 企业微信优先使用剧集 `Series` 封面
+- **通知稳定性与细节修复**：
+  - 新增 `in_flight_events` 并发去重保护，缺失事件 `Id` 与 `Timestamp` 时按 10 秒分桶去重
+  - 启动通知各通道增加异常隔离，避免单通道故障阻塞整个服务
+  - 播放冷却增加 `user_id` 维度，避免多用户同时播放同一内容时误拦截；修正冷却日志中的时间单位
+  - 修复 `format_library_event` 在无季集号时重复 `【剧集】` 前缀的问题
+  - 扩大 `image_cache` 至 `200`，仅启用飞书时跳过无谓的封面 URL 计算
+  - 注册 `SIGTERM` / `SIGINT` 信号处理，容器停止前优雅冲刷未发送批次
 
 ### V1.0.3
 

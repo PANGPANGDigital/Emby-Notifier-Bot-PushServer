@@ -1,4 +1,4 @@
-# APP_VERSION = "1.0.3"
+# APP_VERSION = "1.0.4"
 # https://PeiFeng.li
 
 import logging
@@ -109,7 +109,7 @@ class NetworkUtils:
             logger.info(f"已设置HTTPS代理: {https_proxy}")
 
 # --- 基础配置 ---
-APP_VERSION = "1.0.3"
+APP_VERSION = "1.0.4"
 DEFAULT_TZ = "Europe/Rome"
 USER_TZ = pytz.timezone(os.getenv('TZ', DEFAULT_TZ))
 PLAY_EVENT_COOLDOWN = 5  # 播放类事件冷却时间（5秒）
@@ -134,6 +134,9 @@ ENABLE_COVERS = os.getenv("ENABLE_COVERS", "True").lower() in ("true", "1", "yes
 OVERVIEW_MAX_LENGTH = int(os.getenv("OVERVIEW_MAX_LENGTH", 150))
 DEBUG_MODE = os.getenv("DEBUG_MODE", "False").lower() in ("true", "1", "yes")
 RATING_DECIMAL_PLACES = int(os.getenv("RATING_DECIMAL_PLACES", 1))
+LIBRARY_BATCH_ENABLED = os.getenv("LIBRARY_BATCH_ENABLED", "True").lower() in ("true", "1", "yes")
+LIBRARY_BATCH_WINDOW = max(0.0, float(os.getenv("LIBRARY_BATCH_WINDOW", 30)))
+LIBRARY_BATCH_MAX_WAIT = max(LIBRARY_BATCH_WINDOW, float(os.getenv("LIBRARY_BATCH_MAX_WAIT", 120)))
 
 # --- 字段名称映射 ---
 METADATA_FIELD_MAP = {
@@ -212,6 +215,7 @@ class TrackedTTLCache(TTLCache):
 # --- 核心缓存机制 ---
 sent_events_cache = TrackedTTLCache(maxsize=1000, ttl=86400, cache_name="sent_events")
 sent_events_lock = Lock()
+in_flight_events: set = set()
 
 event_message_id_cache = TrackedTTLCache(maxsize=1000, ttl=604800, cache_name="event_message_ids")
 event_message_id_lock = Lock()
@@ -225,7 +229,7 @@ user_login_cooldown_lock = Lock()
 media_info_cache = TrackedTTLCache(maxsize=200, ttl=3600, cache_name="media_info")
 media_info_lock = Lock()
 
-image_cache = TrackedTTLCache(maxsize=50, ttl=3600, cache_name="image")
+image_cache = TrackedTTLCache(maxsize=200, ttl=3600, cache_name="image")
 image_lock = Lock()
 
 failed_events_queue = Queue(maxsize=500)
@@ -312,6 +316,38 @@ def process_html_tags(text: Optional[str]) -> str:
     return text
 
 # --- 季集范围提取 ---
+def _format_season_episode_ranges(season_episodes: Dict[int, set]) -> str:
+    final_ranges = []
+    for season_num in sorted(season_episodes.keys()):
+        eps = sorted(season_episodes[season_num])
+        if not eps:
+            continue
+
+        standard_season = f"S{season_num:02d}"
+        merged_eps = []
+        current_start = eps[0]
+        current_end = eps[0]
+
+        for ep in eps[1:]:
+            if ep == current_end + 1:
+                current_end = ep
+            else:
+                if current_start != current_end:
+                    merged_eps.append(f"E{current_start:02d}-E{current_end:02d}")
+                else:
+                    merged_eps.append(f"E{current_start:02d}")
+                current_start = ep
+                current_end = ep
+        if current_start != current_end:
+            merged_eps.append(f"E{current_start:02d}-E{current_end:02d}")
+        else:
+            merged_eps.append(f"E{current_start:02d}")
+
+        final_ranges.append(f"{standard_season} {' , '.join(merged_eps)}")
+
+    return " / ".join(final_ranges)
+
+
 def extract_episode_range(file_name_or_metadata: str) -> str:
     if not file_name_or_metadata:
         return ""
@@ -320,13 +356,12 @@ def extract_episode_range(file_name_or_metadata: str) -> str:
     if not season_matches:
         return ""
 
-    season_episodes = {}
+    season_episodes: Dict[int, set] = {}
     for season_part, episodes_str in season_matches:
         season_num_match = re.search(r'(\d{1,3})', season_part)
         if not season_num_match:
             continue
         season_num = int(season_num_match.group(1))
-        standard_season = f"S{season_num:02d}"
 
         episodes_str = episodes_str.replace('，', ',')
         episode_fragments = [frag.strip() for frag in episodes_str.split(',') if frag.strip()]
@@ -339,11 +374,7 @@ def extract_episode_range(file_name_or_metadata: str) -> str:
                 if len(ep_numbers) >= 2:
                     try:
                         start_ep, end_ep = sorted(map(int, ep_numbers[:2]))
-                        for ep in range(start_ep, end_ep + 1):
-                            ep_code = f"E{ep:02d}"
-                            if standard_season not in season_episodes:
-                                season_episodes[standard_season] = set()
-                            season_episodes[standard_season].add(ep_code)
+                        season_episodes.setdefault(season_num, set()).update(range(start_ep, end_ep + 1))
                     except ValueError:
                         continue
             else:
@@ -351,38 +382,11 @@ def extract_episode_range(file_name_or_metadata: str) -> str:
                 if ep_num_match:
                     try:
                         ep_num = int(ep_num_match.group(1))
-                        ep_code = f"E{ep_num:02d}"
-                        if standard_season not in season_episodes:
-                            season_episodes[standard_season] = set()
-                        season_episodes[standard_season].add(ep_code)
+                        season_episodes.setdefault(season_num, set()).add(ep_num)
                     except ValueError:
                         continue
 
-    final_ranges = []
-    for season in sorted(season_episodes.keys()):
-        eps = sorted(season_episodes[season])
-        if not eps:
-            continue
-
-        merged_eps = []
-        current_start = eps[0]
-        current_end = eps[0]
-
-        for ep in eps[1:]:
-            current_end_num = int(current_end[1:])
-            ep_num = int(ep[1:])
-            if ep_num == current_end_num + 1:
-                current_end = ep
-            else:
-                merged_eps.append(f"{current_start}-{current_end}" if current_start != current_end else current_start)
-                current_start = ep
-                current_end = ep
-        merged_eps.append(f"{current_start}-{current_end}" if current_start != current_end else current_start)
-
-        season_range = f"{season} {' , '.join(merged_eps)}"
-        final_ranges.append(season_range)
-
-    return " / ".join(final_ranges)
+    return _format_season_episode_ranges(season_episodes)
 
 # --- 网络连通性检测 ---
 async def check_telegram_connectivity() -> bool:
@@ -812,6 +816,61 @@ def build_feishu_library_card(event_data: Dict, item: Dict, event_type: str) -> 
     return _build_feishu_card(title=title, sections=sections, template=template)
 
 
+def build_feishu_batched_library_card(summary: Dict) -> dict:
+    event_type = summary["event_type"]
+    title_map = {
+        "library.new": f"{_feishu_emoji('library.new')} 媒体库更新 | 批量新增",
+        "library.deleted": f"{_feishu_emoji('library.deleted')} 媒体库更新 | 批量删除",
+        "metadata.update": f"{_feishu_emoji('metadata.update')} 媒体库更新 | 批量元数据刷新",
+    }
+    action_map = {
+        "library.new": "新增",
+        "library.deleted": "删除",
+        "metadata.update": "更新",
+    }
+    title = title_map.get(event_type, f"{_feishu_emoji('info')} {event_type}")
+    template = FEISHU_HEADER_TEMPLATES.get(event_type, "blue")
+    action = action_map.get(event_type, "处理")
+
+    series_display = summary["series_name"]
+    if summary.get("year"):
+        series_display = f"{series_display} ({summary['year']})"
+
+    primary_section = [
+        _feishu_field("time", "时间", _format_feishu_timestamp()),
+        _feishu_field("episode", "内容", f"【剧集】{series_display} · {action} {summary['count']} 集"),
+    ]
+
+    detail_section: List[str] = []
+    if event_type == "library.new":
+        community_rating = summary.get("community_rating")
+        rating_key = _feishu_rating_emoji_key(community_rating)
+        if community_rating is not None:
+            rating_value = f"{community_rating:.{RATING_DECIMAL_PLACES}f}/10"
+        else:
+            rating_value = "暂无"
+        detail_section.append(_feishu_field(rating_key, "社区评分", rating_value))
+
+    if summary.get("episode_range"):
+        detail_section.append(_feishu_field("season_range", "季集范围", summary["episode_range"]))
+
+    if summary.get("tmdb_id"):
+        detail_section.append(_feishu_field("info", "TMDB ID", summary["tmdb_id"]))
+
+    if event_type == "metadata.update" and summary.get("updated_fields"):
+        detail_section.append(_feishu_field("metadata.update", "已更新字段", ", ".join(summary["updated_fields"])))
+
+    sections: List[List[str]] = [primary_section]
+    if detail_section:
+        sections.append(detail_section)
+
+    overview = summary.get("overview")
+    if overview:
+        sections.append([f"{_feishu_emoji('overview')} **剧情简介：**\n{_escape_feishu_md(overview)}"])
+
+    return _build_feishu_card(title=title, sections=sections, template=template)
+
+
 def build_feishu_playback_card(
     data: Dict,
     item: Dict,
@@ -923,6 +982,13 @@ def build_feishu_startup_card(startup_dt: datetime, monitored_events_chinese: Li
             "已启用" if (Config.HTTP_PROXY or Config.HTTPS_PROXY or Config.WECOM_PROXY) else "未启用",
         ),
         _feishu_field("info", "防频繁通知", f"已启用 {PLAY_EVENT_COOLDOWN} 秒冷却时间"),
+        _feishu_field(
+            "info",
+            "剧集批量聚合",
+            f"已启用（窗口 {int(LIBRARY_BATCH_WINDOW)} 秒 / 上限 {int(LIBRARY_BATCH_MAX_WAIT)} 秒）"
+            if (LIBRARY_BATCH_ENABLED and LIBRARY_BATCH_WINDOW > 0)
+            else "未启用",
+        ),
     ]
     events_section = [
         _feishu_field("info", "监控事件", ", ".join(monitored_events_chinese)),
@@ -1052,12 +1118,26 @@ async def is_event_sent(event_key: str) -> bool:
     async with sent_events_lock:
         return event_key in sent_events_cache
 
+async def reserve_event_key(event_key: str) -> bool:
+    """原子预占事件键，防止并发重复请求穿透去重。返回 True 表示预占成功。"""
+    async with sent_events_lock:
+        if event_key in sent_events_cache or event_key in in_flight_events:
+            return False
+        in_flight_events.add(event_key)
+        return True
+
+async def release_event_key(event_key: str) -> None:
+    async with sent_events_lock:
+        in_flight_events.discard(event_key)
+
 async def mark_event_sent(event_key: str) -> None:
     async with sent_events_lock:
+        in_flight_events.discard(event_key)
         sent_events_cache[event_key] = True
 
 async def unmark_event_sent(event_key: str) -> None:
     async with sent_events_lock:
+        in_flight_events.discard(event_key)
         if event_key in sent_events_cache:
             del sent_events_cache[event_key]
 
@@ -1074,13 +1154,13 @@ async def remove_cached_message_id(event_key: str) -> None:
         if event_key in event_message_id_cache:
             del event_message_id_cache[event_key]
 
-async def is_play_event_in_cooldown(item_id: str, event_type: str) -> bool:
-    cache_key = f"{item_id}_{event_type}"
+async def is_play_event_in_cooldown(item_id: str, event_type: str, user_id: str = "") -> bool:
+    cache_key = f"{user_id}_{item_id}_{event_type}"
     async with play_event_cooldown_lock:
         return cache_key in play_event_cooldown_cache
 
-async def mark_play_event_cooldown(item_id: str, event_type: str) -> None:
-    cache_key = f"{item_id}_{event_type}"
+async def mark_play_event_cooldown(item_id: str, event_type: str, user_id: str = "") -> None:
+    cache_key = f"{user_id}_{item_id}_{event_type}"
     async with play_event_cooldown_lock:
         play_event_cooldown_cache[cache_key] = time.time()
 
@@ -1140,8 +1220,12 @@ def get_event_key(event_data: Dict) -> str:
         return f"emby_id_{event_id}"
     
     event_type = event_data.get("Event", "").lower()
-    event_time = event_data.get("Timestamp") or datetime.now().timestamp()
-    time_key = str(int(float(event_time) * 1000))
+    raw_timestamp = event_data.get("Timestamp")
+    if raw_timestamp is not None:
+        time_key = str(int(float(raw_timestamp) * 1000))
+    else:
+        # 缺少事件 ID 与时间戳时按 10 秒分桶，既能拦截短期重试又不影响后续真实事件
+        time_key = f"b{int(time.time() // 10)}"
     
     if event_type in ["library.new", "library.deleted", "metadata.update"]:
         item_id = event_data.get("Item", {}).get("Id") or event_data.get("ItemId")
@@ -1305,7 +1389,7 @@ def format_media_info(item: Dict, event_type: str = "") -> str:
     return "".join(info)
 
 # --- 元数据变更解析 ---
-def parse_updated_fields(description: str) -> List[str]:
+def parse_updated_fields(description: str, limit: Optional[int] = 5) -> List[str]:
     if not description:
         return []
     
@@ -1315,8 +1399,8 @@ def parse_updated_fields(description: str) -> List[str]:
     tracked_fields = [f for f in raw_fields if f in METADATA_TRACKED_FIELDS]
     chinese_fields = [METADATA_FIELD_MAP.get(f, f) for f in tracked_fields]
     
-    if len(chinese_fields) > 5:
-        return chinese_fields[:5] + ["..."]
+    if limit is not None and len(chinese_fields) > limit:
+        return chinese_fields[:limit] + ["..."]
     return chinese_fields
 
 # --- 事件格式化 ---
@@ -1354,16 +1438,14 @@ def format_library_event(event_data: Dict, item: Dict, event_type: str) -> str:
     if media_type == "剧集":
         season = item.get("ParentIndexNumber")
         episode = item.get("IndexNumber")
-        
-        episode_info = []
-        if series_name:
-            episode_info.append(f"{media_emoji} 【剧集】{series_name}")
-        if season is not None and episode is not None:
-            episode_info.append(f"S{season:02d}E{episode:02d} · {base_name}")
+        if series_name and season is not None and episode is not None:
+            info.append(f"{media_emoji} 【剧集】{series_name} S{season:02d}E{episode:02d} · {base_name}")
+        elif series_name:
+            info.append(f"{media_emoji} 【剧集】{series_name} · {base_name}")
+        elif season is not None and episode is not None:
+            info.append(f"{media_emoji} 【剧集】S{season:02d}E{episode:02d} · {base_name}")
         else:
-            episode_info.append(f"{media_emoji} 【剧集】{base_name}")
-        
-        info.append(" ".join(episode_info))
+            info.append(f"{media_emoji} 【剧集】{base_name}")
     else:
         info.append(f"{media_emoji} 【{media_type}】{base_name}")
     
@@ -1623,8 +1705,384 @@ async def print_cache_stats():
         logger.info(f"用户登录时效缓存统计: {user_login_cooldown_cache.get_stats()}")
         await asyncio.sleep(3600)
 
+# --- 媒体库剧集批量聚合器 ---
+BATCHABLE_LIBRARY_EVENTS = ("library.new", "library.deleted", "metadata.update")
+
+
+def _get_library_batch_key(event_type: str, item: Dict) -> Optional[Tuple[str, str]]:
+    if event_type not in BATCHABLE_LIBRARY_EVENTS:
+        return None
+    if item.get("Type") != "Episode":
+        return None
+    series_id = item.get("SeriesId")
+    if series_id:
+        return (event_type, f"id:{series_id}")
+    series_name = (item.get("SeriesName") or "").strip()
+    if series_name:
+        return (event_type, f"name:{series_name.lower()}")
+    return None
+
+
+def _is_int_index(value: Any) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool) and value >= 0
+
+
+def _merge_episode_ranges_from_text(season_episodes: Dict[int, set], text: str) -> None:
+    if not text:
+        return
+    parsed = extract_episode_range(text)
+    if not parsed:
+        return
+    for season_block in parsed.split("/"):
+        m = re.match(r'\s*S(\d{1,3})\s+(.+)', season_block.strip(), re.IGNORECASE)
+        if not m:
+            continue
+        season_num = int(m.group(1))
+        for frag in m.group(2).split(","):
+            frag = frag.strip()
+            ep_nums = [int(n) for n in re.findall(r'[Ee](\d{1,3})', frag)]
+            if len(ep_nums) >= 2 and ("-" in frag or "–" in frag):
+                start_ep, end_ep = sorted(ep_nums[:2])
+                season_episodes.setdefault(season_num, set()).update(range(start_ep, end_ep + 1))
+            elif len(ep_nums) == 1:
+                season_episodes.setdefault(season_num, set()).add(ep_nums[0])
+
+
+def summarize_library_batch(entries: List[Dict]) -> Dict:
+    deduped_entries: List[Dict] = []
+    seen_items: set = set()
+    for entry in entries:
+        item = entry["item"]
+        item_id = item.get("Id")
+        if item_id:
+            dedup_key = f"id:{item_id}"
+        else:
+            dedup_key = f"meta:{item.get('ParentIndexNumber')}:{item.get('IndexNumber')}:{item.get('Name')}"
+        if dedup_key in seen_items:
+            continue
+        seen_items.add(dedup_key)
+        deduped_entries.append(entry)
+
+    event_type = deduped_entries[0]["event_type"]
+    first_item = deduped_entries[0]["item"]
+    series_name = first_item.get("SeriesName") or first_item.get("Name") or "未知剧集"
+
+    year = None
+    community_rating = None
+    tmdb_id = None
+    overview = ""
+    updated_fields_dedup: List[str] = []
+    seen_fields: set = set()
+    season_episodes: Dict[int, set] = {}
+
+    for entry in deduped_entries:
+        item = entry["item"]
+        desc = process_html_tags(entry["data"].get("Description", ""))
+        path = item.get("Path", "")
+
+        if year is None and item.get("ProductionYear"):
+            year = item.get("ProductionYear")
+        if community_rating is None and item.get("CommunityRating") is not None:
+            community_rating = item.get("CommunityRating")
+        if tmdb_id is None:
+            m = re.search(r'TmdbId:\s*(\d+)', desc)
+            if m:
+                tmdb_id = m.group(1)
+        if not overview:
+            candidate = process_html_tags(item.get("Overview") or item.get("Plot") or "")
+            if candidate:
+                overview = candidate[:OVERVIEW_MAX_LENGTH] + "..." if len(candidate) > OVERVIEW_MAX_LENGTH else candidate
+
+        if event_type == "metadata.update":
+            for field in parse_updated_fields(desc, limit=None):
+                if field not in seen_fields:
+                    seen_fields.add(field)
+                    updated_fields_dedup.append(field)
+
+        season = item.get("ParentIndexNumber")
+        episode = item.get("IndexNumber")
+        if _is_int_index(season) and _is_int_index(episode):
+            season_episodes.setdefault(season, set()).add(episode)
+        else:
+            _merge_episode_ranges_from_text(season_episodes, f"{desc} {path}")
+
+    if len(updated_fields_dedup) > 5:
+        updated_fields_display = updated_fields_dedup[:5] + ["..."]
+    else:
+        updated_fields_display = updated_fields_dedup
+
+    counted_episodes = sum(len(eps) for eps in season_episodes.values())
+    count = max(len(deduped_entries), counted_episodes)
+
+    return {
+        "event_type": event_type,
+        "series_name": series_name,
+        "year": year,
+        "count": count,
+        "episode_range": _format_season_episode_ranges(season_episodes),
+        "community_rating": community_rating,
+        "tmdb_id": tmdb_id,
+        "updated_fields": updated_fields_display,
+        "overview": overview,
+        "entries": deduped_entries,
+        "first_item": first_item,
+    }
+
+
+def format_batched_library_event(summary: Dict) -> str:
+    event_type = summary["event_type"]
+    event_map = {
+        "library.new": "⭐ 媒体库更新 | 批量新增 ⭐",
+        "library.deleted": "⭐ 媒体库更新 | 批量删除 ⭐",
+        "metadata.update": "⭐ 媒体库更新 | 批量元数据刷新 ⭐",
+    }
+    action_map = {
+        "library.new": "新增",
+        "library.deleted": "删除",
+        "metadata.update": "更新",
+    }
+    event_name = event_map.get(event_type, f"⭐ {event_type} ⭐")
+    action = action_map.get(event_type, "处理")
+
+    series_display = summary["series_name"]
+    if summary.get("year"):
+        series_display = f"{series_display} ({summary['year']})"
+
+    info = [
+        event_name,
+        "",
+        f"{get_emoji('episode')} 【剧集】{series_display} · {action} {summary['count']} 集",
+        "——————",
+    ]
+
+    if event_type == "library.new":
+        community_rating = summary.get("community_rating")
+        if community_rating is not None:
+            emoji_key = _feishu_rating_emoji_key(community_rating)
+            info.append(f"{get_emoji(emoji_key)} 社区评分: {community_rating:.{RATING_DECIMAL_PLACES}f}/10")
+        else:
+            info.append(f"{get_emoji('rating_default')} 社区评分: 暂无")
+
+    if summary.get("episode_range"):
+        info.append(f"{get_emoji('season_range')} 季集范围: {summary['episode_range']}")
+
+    if summary.get("tmdb_id"):
+        info.append(f"{get_emoji('info')} TMDB id: 「{summary['tmdb_id']}」")
+
+    if event_type == "metadata.update" and summary.get("updated_fields"):
+        info.append("")
+        info.append("🔄 已更新字段:")
+        info.append(f"   • {', '.join(summary['updated_fields'])}")
+
+    overview = summary.get("overview")
+    if overview:
+        info.append("")
+        info.append(f"{get_emoji('overview')} 剧情:\n{overview}")
+
+    return "\n".join(info)
+
+
+def get_series_image_url(entries: List[Dict]) -> Optional[str]:
+    if not EMBY_SERVER_URL:
+        return None
+    for entry in entries:
+        item = entry["item"]
+        series_id = item.get("SeriesId")
+        series_image_tags = item.get("SeriesImageTags", {})
+        if series_id and isinstance(series_image_tags, dict) and "Primary" in series_image_tags:
+            params = [f"tag={series_image_tags['Primary']}", "quality=90", "maxWidth=1200"]
+            if EMBY_API_KEY:
+                params.append(f"api_key={EMBY_API_KEY}")
+            return f"{EMBY_SERVER_URL.rstrip('/')}/Items/{series_id}/Images/Primary?{'&'.join(params)}"
+    return get_emby_image_url(entries[0]["item"], for_wecom=True)
+
+
+def _needs_cover_image() -> bool:
+    return bool(ENABLE_COVERS and (telegram_enabled or wecom_client))
+
+
+async def _dispatch_notification(
+    event_type: str,
+    event_key: str,
+    notification_text: str,
+    image_url: Optional[str],
+    feishu_card: Optional[dict],
+    item_id: Optional[str] = None,
+    user_id: Optional[str] = None,
+) -> bool:
+    send_results = {}
+    if telegram_enabled:
+        if ENABLE_COVERS and image_url and event_type in ["playback.start", "library.new", "metadata.update"]:
+            send_results = await send_telegram_photo(image_url, notification_text, event_key)
+        else:
+            send_results = await send_telegram_message(notification_text, event_key)
+
+    wecom_sent = await send_wecom_message(notification_text, image_url) if wecom_client else False
+    feishu_sent = await send_feishu_card(feishu_card) if (feishu_client and feishu_card) else False
+
+    for chat_id, msg_id in send_results.items():
+        if msg_id:
+            if event_type.startswith("playback") and item_id:
+                await mark_play_event_cooldown(item_id, event_type, user_id or "")
+            elif event_type == "user.authenticated" and user_id:
+                await mark_user_login_cooldown(user_id, event_type)
+        else:
+            sub_event_key = f"{event_key}_chat_{chat_id}"
+            logger.warning(f"[发送失败] 加入重试队列，键: {sub_event_key}，chat_id: {chat_id}")
+            await failed_events_queue.put({
+                "type": "photo" if (ENABLE_COVERS and image_url) else "text",
+                "content": notification_text,
+                "image_url": image_url if (ENABLE_COVERS and image_url) else None,
+                "event_key": sub_event_key,
+                "chat_id": chat_id,
+                "retry_count": 0
+            })
+
+    delivered = wecom_sent or feishu_sent or any(msg_id is not None for msg_id in send_results.values())
+    if delivered:
+        await mark_event_sent(event_key)
+        if event_type.startswith("playback") and item_id:
+            await mark_play_event_cooldown(item_id, event_type, user_id or "")
+        elif event_type == "user.authenticated" and user_id:
+            await mark_user_login_cooldown(user_id, event_type)
+    else:
+        await release_event_key(event_key)
+    return delivered
+
+
+async def _flush_library_entries(entries: List[Dict]) -> None:
+    if not entries:
+        return
+    event_keys = [entry["event_key"] for entry in entries]
+    if len(entries) == 1:
+        entry = entries[0]
+        event_type = entry["event_type"]
+        data = entry["data"]
+        item = entry["item"]
+        notification_text = format_library_event(data, item, event_type)
+        image_url = get_emby_image_url(item, for_wecom=True) if _needs_cover_image() else None
+        feishu_card = build_feishu_library_card(data, item, event_type) if feishu_client else None
+        await _dispatch_notification(
+            event_type=event_type,
+            event_key=entry["event_key"],
+            notification_text=notification_text,
+            image_url=image_url,
+            feishu_card=feishu_card,
+            item_id=item.get("Id"),
+        )
+        return
+
+    summary = summarize_library_batch(entries)
+    if summary["count"] == 1:
+        await _flush_library_entries([summary["entries"][0]])
+        for extra_key in event_keys:
+            if extra_key != summary["entries"][0]["event_key"]:
+                await mark_event_sent(extra_key)
+        return
+
+    event_type = summary["event_type"]
+    batch_event_key = f"batch_{event_type}_{hashlib.sha1('|'.join(sorted(event_keys)).encode('utf-8')).hexdigest()[:16]}"
+    notification_text = format_batched_library_event(summary)
+    image_url = get_series_image_url(summary["entries"]) if _needs_cover_image() else None
+    feishu_card = build_feishu_batched_library_card(summary) if feishu_client else None
+    logger.info(
+        f"[批量聚合发送] {event_type} 剧集={summary['series_name']} "
+        f"集数={summary['count']} 范围={summary['episode_range'] or '未知'}"
+    )
+    delivered = await _dispatch_notification(
+        event_type=event_type,
+        event_key=batch_event_key,
+        notification_text=notification_text,
+        image_url=image_url,
+        feishu_card=feishu_card,
+    )
+    for ek in event_keys:
+        if delivered:
+            await mark_event_sent(ek)
+        else:
+            await release_event_key(ek)
+
+
+class LibraryEventBatcher:
+    """按 (event_type, series) 对单集媒体库事件做滑动防抖 + 最大等待聚合。"""
+
+    def __init__(self, window_seconds: float, max_wait_seconds: float) -> None:
+        self.window_seconds = window_seconds
+        self.max_wait_seconds = max(window_seconds, max_wait_seconds)
+        self._buckets: Dict[Tuple[str, str], Dict[str, Any]] = {}
+        self._lock = Lock()
+        self._wakeup = asyncio.Event()
+
+    async def add(self, batch_key: Tuple[str, str], entry: Dict) -> None:
+        now = time.monotonic()
+        async with self._lock:
+            bucket = self._buckets.get(batch_key)
+            if bucket is None:
+                self._buckets[batch_key] = {
+                    "entries": [entry],
+                    "first_seen": now,
+                    "flush_at": min(now + self.window_seconds, now + self.max_wait_seconds),
+                }
+            else:
+                bucket["entries"].append(entry)
+                max_deadline = bucket["first_seen"] + self.max_wait_seconds
+                bucket["flush_at"] = min(now + self.window_seconds, max_deadline)
+        self._wakeup.set()
+
+    async def _pop_due(self) -> List[List[Dict]]:
+        now = time.monotonic()
+        due_batches: List[List[Dict]] = []
+        async with self._lock:
+            due_keys = [k for k, b in self._buckets.items() if b["flush_at"] <= now]
+            for key in due_keys:
+                due_batches.append(self._buckets.pop(key)["entries"])
+        return due_batches
+
+    async def _next_wait(self) -> Optional[float]:
+        now = time.monotonic()
+        async with self._lock:
+            if not self._buckets:
+                return None
+            earliest = min(b["flush_at"] for b in self._buckets.values())
+        return max(0.0, earliest - now)
+
+    async def flush_all(self) -> None:
+        async with self._lock:
+            all_batches = [b["entries"] for b in self._buckets.values()]
+            self._buckets.clear()
+        for entries in all_batches:
+            try:
+                await _flush_library_entries(entries)
+            except Exception as exc:
+                logger.error(f"[批量聚合冲刷异常] {exc}", exc_info=DEBUG_MODE)
+
+    async def run(self) -> None:
+        while True:
+            due_batches = await self._pop_due()
+            for entries in due_batches:
+                try:
+                    await _flush_library_entries(entries)
+                except Exception as exc:
+                    logger.error(f"[批量聚合发送异常] {exc}", exc_info=DEBUG_MODE)
+
+            wait_seconds = await self._next_wait()
+            self._wakeup.clear()
+            if wait_seconds is None:
+                await self._wakeup.wait()
+            elif wait_seconds > 0:
+                try:
+                    await asyncio.wait_for(self._wakeup.wait(), timeout=wait_seconds)
+                except asyncio.TimeoutError:
+                    pass
+
+
+library_batcher = LibraryEventBatcher(LIBRARY_BATCH_WINDOW, LIBRARY_BATCH_MAX_WAIT)
+
+
 # --- Webhook处理函数 ---
 async def emby_webhook_handler(request: web.Request) -> web.Response:
+    reserved_event_key: Optional[str] = None
+    handed_off = False
     try:
         if request.content_type == "application/json":
             data_str = await request.text()
@@ -1643,18 +2101,20 @@ async def emby_webhook_handler(request: web.Request) -> web.Response:
         event_key = get_event_key(data)
         logger.debug(f"处理事件，键: {event_key}")
         
-        if await is_event_sent(event_key) or (await get_cached_message_id(event_key) is not None):
-            logger.debug(f"[重复拦截] 已处理，键: {event_key}")
+        if await get_cached_message_id(event_key) is not None or not await reserve_event_key(event_key):
+            logger.debug(f"[重复拦截] 已处理或处理中，键: {event_key}")
             return web.Response(text="重复事件，已跳过", status=200)
+        reserved_event_key = event_key
         
         event_type = data.get("Event", "").lower()
         
         if event_type.startswith("playback"):
             item = data.get("Item", {})
             item_id = item.get("Id") or data.get("ItemId")
+            user_id = (data.get("User") or {}).get("Id") or ""
             if item_id:
-                if await is_play_event_in_cooldown(item_id, event_type):
-                    logger.debug(f"[时效拦截] 同一内容({item_id})的{event_type}事件5分钟内已发送，跳过")
+                if await is_play_event_in_cooldown(item_id, event_type, user_id):
+                    logger.debug(f"[时效拦截] 用户({user_id or '未知'})内容({item_id})的{event_type}事件{PLAY_EVENT_COOLDOWN}秒内已发送，跳过")
                     return web.Response(text="时效内重复事件，已跳过", status=200)
         
         if event_type == "user.authenticated":
@@ -1662,7 +2122,7 @@ async def emby_webhook_handler(request: web.Request) -> web.Response:
             user_id = user.get("Id")
             if user_id:
                 if await is_user_login_in_cooldown(user_id, event_type):
-                    logger.debug(f"[时效拦截] 同一用户({user_id})的登录事件5分钟内已发送，跳过")
+                    logger.debug(f"[时效拦截] 同一用户({user_id})的登录事件{USER_LOGIN_COOLDOWN}秒内已发送，跳过")
                     return web.Response(text="登录事件时效内重复，已跳过", status=200)
         
         is_valid, reason = is_valid_event(data)
@@ -1670,12 +2130,14 @@ async def emby_webhook_handler(request: web.Request) -> web.Response:
             logger.warning(f"[无效事件] {reason}，键: {event_key}")
             await mark_event_sent(event_key)
             await cache_message_id(event_key, -1)
+            handed_off = True
             return web.Response(text=f"无效事件: {reason}", status=400)
         
         if event_type not in EMBY_MONITOR_EVENTS:
             logger.debug(f"事件{event_type}不在监控列表，键: {event_key}")
             await mark_event_sent(event_key)
             await cache_message_id(event_key, -2)
+            handed_off = True
             return web.Response(text="事件不监控", status=200)
         
         user = data.get("User", {})
@@ -1757,12 +2219,12 @@ async def emby_webhook_handler(request: web.Request) -> web.Response:
                 
                 caption.extend(["", f"{get_emoji('overview')} 剧情:\n{overview}"])
                 notification_text = "\n".join(caption)
-                image_url = get_emby_image_url(item, for_wecom=True) if ENABLE_COVERS else None
+                image_url = get_emby_image_url(item, for_wecom=True) if _needs_cover_image() else None
 
             if feishu_client:
                 feishu_card = build_feishu_playback_card(data, item, user, event_type, device_name, ip_address)
         
-        elif event_type in ["library.new", "library.deleted", "metadata.update"]:
+        elif event_type in BATCHABLE_LIBRARY_EVENTS:
             if not item:
                 msg = [f"⭐ 媒体库事件 ⭐", "", f"{get_emoji('error')} 缺少详细数据"]
                 notification_text = "\n".join(msg)
@@ -1776,8 +2238,20 @@ async def emby_webhook_handler(request: web.Request) -> web.Response:
                         template=FEISHU_HEADER_TEMPLATES["warning"],
                     )
             else:
+                batch_key = _get_library_batch_key(event_type, item) if (LIBRARY_BATCH_ENABLED and LIBRARY_BATCH_WINDOW > 0) else None
+                if batch_key is not None:
+                    await library_batcher.add(batch_key, {
+                        "event_type": event_type,
+                        "data": data,
+                        "item": item,
+                        "event_key": event_key,
+                    })
+                    handed_off = True
+                    logger.debug(f"[进入聚合队列] 键={batch_key} 事件={event_key}")
+                    return web.Response(text="已加入聚合队列", status=200)
+
                 notification_text = format_library_event(data, item, event_type)
-                image_url = get_emby_image_url(item, for_wecom=True) if ENABLE_COVERS else None
+                image_url = get_emby_image_url(item, for_wecom=True) if _needs_cover_image() else None
                 if feishu_client:
                     feishu_card = build_feishu_library_card(data, item, event_type)
         
@@ -1794,52 +2268,24 @@ async def emby_webhook_handler(request: web.Request) -> web.Response:
                     template=FEISHU_HEADER_TEMPLATES["unknown"],
                 )
         
-        # Telegram / 企业微信 / 飞书 三通道互不依赖
-        send_results = {}
-        if telegram_enabled:
-            if ENABLE_COVERS and image_url and event_type in ["playback.start", "library.new", "metadata.update"]:
-                send_results = await send_telegram_photo(image_url, notification_text, event_key)
-            else:
-                send_results = await send_telegram_message(notification_text, event_key)
-
-        wecom_sent = await send_wecom_message(notification_text, image_url) if wecom_client else False
-        feishu_sent = await send_feishu_card(feishu_card) if (feishu_client and feishu_card) else False
-        
-        # 处理发送失败的聊天ID
-        for chat_id, msg_id in send_results.items():
-            if msg_id:
-                # 标记冷却（仅对成功发送的ID生效）
-                if event_type.startswith("playback") and item.get("Id"):
-                    await mark_play_event_cooldown(item.get("Id"), event_type)
-                elif event_type == "user.authenticated" and user.get("Id"):
-                    await mark_user_login_cooldown(user.get("Id"), event_type)
-            else:
-                # 失败的ID加入重试队列
-                sub_event_key = f"{event_key}_chat_{chat_id}"
-                logger.warning(f"[发送失败] 加入重试队列，键: {sub_event_key}，chat_id: {chat_id}")
-                await failed_events_queue.put({
-                    "type": "photo" if (ENABLE_COVERS and image_url) else "text",
-                    "content": notification_text,
-                    "image_url": image_url if (ENABLE_COVERS and image_url) else None,
-                    "event_key": sub_event_key,
-                    "chat_id": chat_id,
-                    "retry_count": 0
-                })
-
-        delivered = wecom_sent or feishu_sent or any(msg_id is not None for msg_id in send_results.values())
-        if delivered:
-            # 用基础事件键去重，使仅配置企业微信的部署也具备重复事件保护。
-            await mark_event_sent(event_key)
-            if event_type.startswith("playback") and item.get("Id"):
-                await mark_play_event_cooldown(item.get("Id"), event_type)
-            elif event_type == "user.authenticated" and user.get("Id"):
-                await mark_user_login_cooldown(user.get("Id"), event_type)
-        
+        handed_off = True
+        await _dispatch_notification(
+            event_type=event_type,
+            event_key=event_key,
+            notification_text=notification_text,
+            image_url=image_url,
+            feishu_card=feishu_card,
+            item_id=item.get("Id") if isinstance(item, dict) else None,
+            user_id=user.get("Id") if isinstance(user, dict) else None,
+        )
         return web.Response(status=200)
     
     except Exception as e:
         logger.error(f"处理事件异常: {str(e)}", exc_info=DEBUG_MODE)
         return web.Response(status=500)
+    finally:
+        if reserved_event_key and not handed_off:
+            await release_event_key(reserved_event_key)
 
 # --- 服务启动 ---
 async def main():
@@ -1869,6 +2315,7 @@ async def main():
         f"{get_emoji('info')} 飞书群机器人: {'已启用（' + str(len(Config.FEISHU_WEBHOOK_URLS)) + ' 个webhook）' if feishu_client else '未启用'}\n"
         f"{get_emoji('info')} 网络代理配置: {'已启用' if (Config.HTTP_PROXY or Config.HTTPS_PROXY or Config.WECOM_PROXY) else '未启用'}\n"
         f"{get_emoji('info')} 防频繁通知: 已启用{PLAY_EVENT_COOLDOWN}秒冷却时间\n"
+        f"{get_emoji('info')} 剧集批量聚合: {'已启用（窗口 ' + str(int(LIBRARY_BATCH_WINDOW)) + ' 秒 / 上限 ' + str(int(LIBRARY_BATCH_MAX_WAIT)) + ' 秒）' if (LIBRARY_BATCH_ENABLED and LIBRARY_BATCH_WINDOW > 0) else '未启用'}\n"
         f"{get_emoji('time')} 启动时间: {startup_time}\n"
         f"{get_emoji('info')} 监控事件: {', '.join(monitored_events_chinese)}"
         )
@@ -1876,11 +2323,19 @@ async def main():
     
     retry_task = asyncio.create_task(retry_failed_events()) if Config.telegram_configured() else None
     stats_task = asyncio.create_task(print_cache_stats())
-    logger.info("缓存统计任务已启动%s", "，Telegram 失败事件重试任务已启动" if retry_task else "")
+    batcher_task = asyncio.create_task(library_batcher.run()) if (LIBRARY_BATCH_ENABLED and LIBRARY_BATCH_WINDOW > 0) else None
+    logger.info(
+        "缓存统计任务已启动%s%s",
+        "，Telegram 失败事件重试任务已启动" if retry_task else "",
+        "，剧集批量聚合任务已启动" if batcher_task else "",
+    )
     
     start_event_key = f"startup_{startup_dt.timestamp()//300}"
     if telegram_enabled:
-        await send_telegram_message(startup_info, start_event_key)
+        try:
+            await send_telegram_message(startup_info, start_event_key)
+        except Exception as exc:
+            logger.error("Telegram 启动通知发送异常：%s", exc, exc_info=DEBUG_MODE)
     elif Config.telegram_configured():
         for chat_id in Config.TELEGRAM_CHAT_IDS:
             sub_event_key = f"{start_event_key}_chat_{chat_id}"
@@ -1892,9 +2347,15 @@ async def main():
                 "retry_count": 0
             })
     if wecom_client:
-        await send_wecom_message(startup_info)
+        try:
+            await send_wecom_message(startup_info)
+        except Exception as exc:
+            logger.error("企业微信启动通知发送异常：%s", exc, exc_info=DEBUG_MODE)
     if feishu_client:
-        await send_feishu_card(build_feishu_startup_card(startup_dt, monitored_events_chinese))
+        try:
+            await send_feishu_card(build_feishu_startup_card(startup_dt, monitored_events_chinese))
+        except Exception as exc:
+            logger.error("飞书启动通知发送异常：%s", exc, exc_info=DEBUG_MODE)
     
     runner = web.AppRunner(webapp)
     await runner.setup()
@@ -1903,9 +2364,18 @@ async def main():
     logger.info(f"Web服务监听: {WEBHOOK_HOST}:{WEBHOOK_PORT}")
     
     shutdown_event = asyncio.Event()
+    loop = asyncio.get_running_loop()
+    for sig in (signal.SIGTERM, signal.SIGINT):
+        try:
+            loop.add_signal_handler(sig, shutdown_event.set)
+        except NotImplementedError:
+            pass
     try:
         await shutdown_event.wait()
     finally:
+        if batcher_task:
+            batcher_task.cancel()
+        await library_batcher.flush_all()
         await failed_events_queue.join()
         if retry_task:
             retry_task.cancel()

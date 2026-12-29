@@ -5,7 +5,7 @@ services:
     build:
       context: .
       dockerfile: dockerfile
-    image: emby-notifier-bot-pushserver:1.0.3
+    image: emby-notifier-bot-pushserver:1.0.4
     container_name: emby-notifier-bot-pushserver
     environment:
       TZ: "Asia/Shanghai"
@@ -16,6 +16,10 @@ services:
       EMBY_SERVER_URL: "http://your_emby_server:8096"
       EMBY_API_KEY: "your_api_key_here"
       OVERVIEW_MAX_LENGTH: "300"
+      # 剧集批量聚合（整季入库/删除/元数据刷新合并为一条通知）
+      LIBRARY_BATCH_ENABLED: "true"
+      LIBRARY_BATCH_WINDOW: "30"
+      LIBRARY_BATCH_MAX_WAIT: "120"
 
       # 飞书群自定义机器人（推荐）：仅需 FEISHU_WEBHOOK_URL 即可启用。
       # 支持多个 webhook（逗号分隔），分别推送到不同群。
